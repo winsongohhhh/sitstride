@@ -31,15 +31,31 @@ function placePopup() {
   if (!win || win.isDestroyed()) return;
   const display = screen.getPrimaryDisplay();
   const area = display.workArea;
-  const width = Math.min(320, area.width - 24), height = Math.min(480, area.height - 24);
+  const width = Math.max(1, Math.min(320, area.width - 24)), height = Math.max(1, Math.min(480, area.height - 24));
   win.setBounds({ width, height, x: Math.round(area.x + area.width - width - 12), y: Math.round(area.y + area.height - height - 12) });
 }
 function showPopup(focus = false, settings = false) {
   if (!win || win.isDestroyed()) return;
   if (win.isMinimized()) win.restore();
   placePopup();
-  if (focus) { win.show(); win.focus(); } else win.showInactive();
+  win.setAlwaysOnTop?.(true, 'screen-saver');
+  if (focus) {
+    win.show();
+    win.focus();
+  } else {
+    win.showInactive();
+    if (!win.isVisible()) win.show();
+  }
+  win.setAlwaysOnTop?.(true, 'screen-saver');
+  win.moveTop?.();
+  placePopup();
   if (settings) win.webContents.send('open-settings');
+  publish();
+}
+function onSystemActive() {
+  if (!timer) return;
+  const s = timer.snapshot();
+  if (s.due && !s.paused && notified) showPopup(false);
   publish();
 }
 function hidePopup() {
@@ -138,7 +154,8 @@ async function init() {
   if (pendingShow || !process.argv.includes('--background')) showPopup(pendingShow);
   pendingShow = false;
   ticker = setInterval(publish, 1000);
-  powerMonitor.on('resume', publish);
+  powerMonitor.on('resume', onSystemActive);
+  powerMonitor.on('unlock-screen', onSystemActive);
   screen.on('display-metrics-changed', placePopup);
   screen.on('display-removed', placePopup);
   record('ready', { tray: !tray.isDestroyed(), state: timer.snapshot(), bounds: win.getBounds() });

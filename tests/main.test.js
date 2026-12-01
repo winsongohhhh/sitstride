@@ -39,7 +39,8 @@ class FakeTimer {
   updateSettings(settings) { this.settings = settings; return this.snapshot(); }
 }
 
-async function loadMain() {
+async function loadMain(options = {}) {
+  const { argv = ['node', 'main.js'], showInactiveMakesVisible = true } = options;
   const app = new EventEmitter();
   Object.assign(app, {
     isPackaged: false,
@@ -53,6 +54,7 @@ async function loadMain() {
   const ipcMain = { handlers: new Map(), handle(name, fn) { this.handlers.set(name, fn); } };
   const screen = new EventEmitter();
   screen.getPrimaryDisplay = () => ({ workArea: { x: 0, y: 0, width: 1200, height: 800 } });
+  const powerMonitor = new EventEmitter();
   const shell = { beepCalls: 0, beep() { this.beepCalls++; } };
   let tickerCallback, tickerCleared = false;
   let windowInstance, trayInstance;
@@ -68,17 +70,20 @@ async function loadMain() {
   class FakeWindow extends EventEmitter {
     constructor(options) {
       super(); this.options = options; this.webContents = new FakeWebContents(); this.visible = false; this.minimized = false;
-      this.bounds = {}; this.destroyed = false; this.calls = { show: 0, showInactive: 0, focus: 0, hide: 0, minimize: 0, restore: 0 };
+      this.bounds = {}; this.destroyed = false; this.alwaysOnTopArgs = [];
+      this.calls = { show: 0, showInactive: 0, focus: 0, hide: 0, minimize: 0, restore: 0, moveTop: 0, setAlwaysOnTop: 0, setBounds: 0 };
       windowInstance = this;
     }
     setMenu() {}
-    setBounds(bounds) { this.bounds = bounds; }
+    setBounds(bounds) { this.calls.setBounds++; this.bounds = bounds; }
     getBounds() { return this.bounds; }
     isDestroyed() { return this.destroyed; }
     isVisible() { return this.visible; }
     isMinimized() { return this.minimized; }
     show() { this.calls.show++; this.visible = true; }
-    showInactive() { this.calls.showInactive++; this.visible = true; }
+    showInactive() { this.calls.showInactive++; if (showInactiveMakesVisible) this.visible = true; }
+    setAlwaysOnTop(flag, level) { this.calls.setAlwaysOnTop++; this.alwaysOnTopArgs.push([flag, level]); }
+    moveTop() { this.calls.moveTop++; }
     focus() { this.calls.focus++; }
     hide() { this.calls.hide++; this.visible = false; }
     minimize() { this.calls.minimize++; this.minimized = true; this.emit('minimize', { preventDefault: () => {} }); }
@@ -96,17 +101,17 @@ async function loadMain() {
   const nativeImage = { createFromPath: () => ({ resize: () => ({}) }) };
   const context = {
     require(request) {
-      if (request === 'electron') return { app, BrowserWindow: FakeWindow, Tray: FakeTray, Menu, ipcMain, screen, nativeImage, powerMonitor: new EventEmitter(), shell };
+      if (request === 'electron') return { app, BrowserWindow: FakeWindow, Tray: FakeTray, Menu, ipcMain, screen, nativeImage, powerMonitor, shell };
       if (request === './timer') return { ReminderTimer: FakeTimer, DEFAULTS: { sitMinutes: 60, standMinutes: 5, startAtLogin: false, reducedMotion: false, sound: false }, validateSettings: value => value };
       return require(request);
     },
     module: { exports: {} }, exports: {}, __dirname: path.dirname(mainPath), __filename: mainPath,
-    process: { ...process, argv: ['node', 'main.js'], env: { ...process.env, STANDUP_DIAGNOSTICS: '' } },
+    process: { ...process, argv, env: { ...process.env, STANDUP_DIAGNOSTICS: '' } },
     setInterval: callback => { tickerCallback = callback; return 1; }, clearInterval() { tickerCleared = true; }, console,
   };
   vm.runInNewContext(fs.readFileSync(mainPath, 'utf8'), context, { filename: mainPath });
   await new Promise(resolve => setImmediate(resolve));
-  return { app, ipcMain, screen, shell, win: windowInstance, tray: trayInstance, tick: () => tickerCallback(), tickerCleared: () => tickerCleared };
+  return { app, ipcMain, screen, powerMonitor, shell, win: windowInstance, tray: trayInstance, tick: () => tickerCallback(), tickerCleared: () => tickerCleared };
 }
 
 test('main process supports minimize-to-tray without pausing the timer', async () => {
@@ -243,4 +248,39 @@ test('background ticker publishes countdown updates while hidden', async () => {
   h.tick();
   const after = h.win.webContents.sent.filter(message => message.channel === 'state').at(-1).value.remainingMs;
   assert.equal(after < before, true);
+});
+
+test('background startup stays hidden initially and raises the due stand reminder on top', async () => {
+  const h = await loadMain({ argv: ['node', 'main.js', '--background'] });
+  assert.equal(h.win.isVisible(), false);
+  assert.equal(h.win.calls.showInactive, 0);
+  assert.equal(h.win.calls.show, 0);
+  for (let i = 0; i < 70; i++) h.tick();
+  assert.equal(h.win.isVisible(), true);
+  assert.equal(h.win.calls.showInactive, 1);
+  assert.equal(h.win.calls.moveTop, 1);
+  assert.deepEqual(h.win.alwaysOnTopArgs.at(-1), [true, 'screen-saver']);
+});
+
+test('due reminder falls back to show() if showInactive() leaves a never-shown window hidden', async () => {
+  const h = await loadMain({ argv: ['node', 'main.js', '--background'], showInactiveMakesVisible: false });
+  assert.equal(h.win.isVisible(), false);
+  for (let i = 0; i < 70; i++) h.tick();
+  assert.equal(h.win.calls.showInactive, 1);
+  assert.equal(h.win.calls.show, 1);
+  assert.equal(h.win.isVisible(), true);
+  assert.equal(h.win.calls.moveTop, 1);
+});
+
+test('unlock-screen and resume re-raise an already-due reminder popup without extra beeps', async () => {
+  const h = await loadMain({ argv: ['node', 'main.js', '--background'] });
+  for (let i = 0; i < 70; i++) h.tick();
+  const showsAfterDue = h.win.calls.showInactive;
+  const beepsAfterDue = h.shell.beepCalls;
+  h.powerMonitor.emit('unlock-screen');
+  assert.equal(h.win.calls.showInactive, showsAfterDue + 1);
+  assert.equal(h.shell.beepCalls, beepsAfterDue);
+  h.powerMonitor.emit('resume');
+  assert.equal(h.win.calls.showInactive, showsAfterDue + 2);
+  assert.equal(h.shell.beepCalls, beepsAfterDue);
 });
