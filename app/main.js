@@ -11,6 +11,9 @@ const diagnostics = process.env.STANDUP_DIAGNOSTICS;
 function record(event, data) {
   if (diagnostics) fs.appendFileSync(diagnostics, JSON.stringify({ event, data, at: Date.now() }) + '\n');
 }
+app.setName('SitStride');
+app.setPath('userData', path.join(app.getPath('appData'), 'StandUp'));
+app.setAppUserModelId('com.standup.desktop');
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.on('second-instance', () => { pendingShow = true; if (win && !win.webContents.isLoading()) { showPopup(true); pendingShow = false; } });
@@ -27,10 +30,17 @@ function writeSettings(settings) {
   fs.writeFileSync(temp, JSON.stringify(settings, null, 2), 'utf8');
   fs.renameSync(temp, settingsPath());
 }
+function syncLoginItem(openAtLogin) {
+  if (process.platform !== 'win32' || !app.isPackaged) return true;
+  app.setLoginItemSettings({ openAtLogin, enabled: openAtLogin, path: process.execPath, args: ['--background'] });
+  const actual = app.getLoginItemSettings({ path: process.execPath, args: ['--background'] });
+  return actual.openAtLogin === openAtLogin && (!openAtLogin || actual.executableWillLaunchAtLogin !== false);
+}
 function placePopup() {
   if (!win || win.isDestroyed()) return;
-  const display = screen.getPrimaryDisplay();
-  const area = display.workArea;
+  const display = screen.getPrimaryDisplay?.();
+  const area = display?.workArea;
+  if (!area || area.width <= 0 || area.height <= 0) return;
   const width = Math.max(1, Math.min(320, area.width - 24)), height = Math.max(1, Math.min(480, area.height - 24));
   win.setBounds({ width, height, x: Math.round(area.x + area.width - width - 12), y: Math.round(area.y + area.height - height - 12) });
 }
@@ -100,10 +110,10 @@ function rebuildMenu(s) {
   ]));
 }
 async function init() {
-  app.setName('SitStride');
-  app.setPath('userData', path.join(app.getPath('appData'), 'StandUp'));
-  app.setAppUserModelId('com.standup.desktop');
   timer = new ReminderTimer(readSettings());
+  if (timer.settings.startAtLogin) {
+    try { syncLoginItem(true); } catch (err) { record('startup-sync-error', err.message); }
+  }
   const icon = nativeImage.createFromPath(path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png'));
   const trayIcon = nativeImage.createFromPath(path.join(__dirname, 'assets', 'tray.png'));
   tray = new Tray(trayIcon.resize({ width: 32, height: 32 }));
@@ -136,13 +146,9 @@ async function init() {
     if (name === 'save-settings') {
       const settings = validateSettings(payload);
       const previousLogin = timer.settings.startAtLogin;
-      if (process.platform === 'win32' && app.isPackaged) {
-        app.setLoginItemSettings({ openAtLogin: settings.startAtLogin, path: process.execPath, args: ['--background'] });
-        const actual = app.getLoginItemSettings({ path: process.execPath, args: ['--background'] }).openAtLogin;
-        if (actual !== settings.startAtLogin) throw new Error('Startup change failed. Check Windows Settings.');
-      }
+      if (!syncLoginItem(settings.startAtLogin)) throw new Error('Startup change failed. Check Windows Settings.');
       try { writeSettings(settings); } catch {
-        if (process.platform === 'win32' && app.isPackaged) app.setLoginItemSettings({ openAtLogin: previousLogin, path: process.execPath, args: ['--background'] });
+        try { syncLoginItem(previousLogin); } catch { /* Best-effort rollback. */ }
         throw new Error('Settings not saved. Check disk space.');
       }
       timer.updateSettings(settings); publish(); return timer.snapshot();

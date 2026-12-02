@@ -40,16 +40,34 @@ class FakeTimer {
 }
 
 async function loadMain(options = {}) {
-  const { argv = ['node', 'main.js'], showInactiveMakesVisible = true } = options;
+  const {
+    argv = ['node', 'main.js'],
+    showInactiveMakesVisible = true,
+    isPackaged = false,
+    platform = process.platform,
+    initialSettings = null,
+    loginItemResult = null,
+  } = options;
+  const initOrder = [];
+  const loginCalls = [];
+  let currentLogin = { openAtLogin: false, executableWillLaunchAtLogin: false };
   const app = new EventEmitter();
   Object.assign(app, {
-    isPackaged: false,
-    requestSingleInstanceLock: () => true,
+    isPackaged,
+    requestSingleInstanceLock: () => { initOrder.push('requestSingleInstanceLock'); return true; },
     quit: () => { app.quitCalls++; app.emit('before-quit'); }, quitCalls: 0,
     getPath: name => name === 'appData' ? '/tmp' : '/tmp/standup-main-test',
-    setPath() {}, setName() {},
-    whenReady: () => Promise.resolve(),
-    setAppUserModelId() {},
+    setPath(name) { initOrder.push(`setPath:${name}`); },
+    setName() { initOrder.push('setName'); },
+    whenReady: () => { initOrder.push('whenReady'); return Promise.resolve(); },
+    setAppUserModelId() { initOrder.push('setAppUserModelId'); },
+    setLoginItemSettings(opts) {
+      loginCalls.push(opts);
+      currentLogin = { openAtLogin: opts.openAtLogin, executableWillLaunchAtLogin: opts.enabled !== false && opts.openAtLogin };
+    },
+    getLoginItemSettings() {
+      return loginItemResult ? loginItemResult(currentLogin) : currentLogin;
+    },
   });
   const ipcMain = { handlers: new Map(), handle(name, fn) { this.handlers.set(name, fn); } };
   const screen = new EventEmitter();
@@ -97,21 +115,28 @@ async function loadMain(options = {}) {
     setContextMenu(menu) { this.menu = menu; }
     destroy() { this.destroyed = true; }
   }
+  class ConfiguredFakeTimer extends FakeTimer {
+    constructor(settings) {
+      super();
+      if (settings) this.settings = { ...this.settings, ...settings };
+    }
+  }
   const Menu = { buildFromTemplate: template => template };
   const nativeImage = { createFromPath: () => ({ resize: () => ({}) }) };
+  const defaults = { sitMinutes: 60, standMinutes: 5, startAtLogin: false, reducedMotion: false, sound: false, ...(initialSettings || {}) };
   const context = {
     require(request) {
       if (request === 'electron') return { app, BrowserWindow: FakeWindow, Tray: FakeTray, Menu, ipcMain, screen, nativeImage, powerMonitor, shell };
-      if (request === './timer') return { ReminderTimer: FakeTimer, DEFAULTS: { sitMinutes: 60, standMinutes: 5, startAtLogin: false, reducedMotion: false, sound: false }, validateSettings: value => value };
+      if (request === './timer') return { ReminderTimer: ConfiguredFakeTimer, DEFAULTS: defaults, validateSettings: value => value };
       return require(request);
     },
     module: { exports: {} }, exports: {}, __dirname: path.dirname(mainPath), __filename: mainPath,
-    process: { ...process, argv, env: { ...process.env, STANDUP_DIAGNOSTICS: '' } },
+    process: { ...process, platform, argv, env: { ...process.env, STANDUP_DIAGNOSTICS: '' } },
     setInterval: callback => { tickerCallback = callback; return 1; }, clearInterval() { tickerCleared = true; }, console,
   };
   vm.runInNewContext(fs.readFileSync(mainPath, 'utf8'), context, { filename: mainPath });
   await new Promise(resolve => setImmediate(resolve));
-  return { app, ipcMain, screen, powerMonitor, shell, win: windowInstance, tray: trayInstance, tick: () => tickerCallback(), tickerCleared: () => tickerCleared };
+  return { app, ipcMain, screen, powerMonitor, shell, win: windowInstance, tray: trayInstance, initOrder, loginCalls, tick: () => tickerCallback(), tickerCleared: () => tickerCleared };
 }
 
 test('main process supports minimize-to-tray without pausing the timer', async () => {
@@ -283,4 +308,42 @@ test('unlock-screen and resume re-raise an already-due reminder popup without ex
   h.powerMonitor.emit('resume');
   assert.equal(h.win.calls.showInactive, showsAfterDue + 2);
   assert.equal(h.shell.beepCalls, beepsAfterDue);
+});
+
+test('app identity and userData path are configured before requestSingleInstanceLock', async () => {
+  const h = await loadMain();
+  const lockIndex = h.initOrder.indexOf('requestSingleInstanceLock');
+  assert.ok(lockIndex > 0);
+  assert.ok(h.initOrder.indexOf('setName') < lockIndex);
+  assert.ok(h.initOrder.indexOf('setPath:userData') < lockIndex);
+  assert.ok(h.initOrder.indexOf('setAppUserModelId') < lockIndex);
+});
+
+test('packaged Windows startup syncs login item with enabled:true when startAtLogin is saved', async () => {
+  const h = await loadMain({
+    isPackaged: true,
+    platform: 'win32',
+    initialSettings: { startAtLogin: true },
+  });
+  assert.equal(h.loginCalls.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(h.loginCalls[0])), {
+    openAtLogin: true,
+    enabled: true,
+    path: process.execPath,
+    args: ['--background'],
+  });
+});
+
+test('save-settings fails if Windows StartupApproved keeps login item disabled', async () => {
+  const h = await loadMain({
+    isPackaged: true,
+    platform: 'win32',
+    loginItemResult: () => ({ openAtLogin: true, executableWillLaunchAtLogin: false }),
+  });
+  const action = h.ipcMain.handlers.get('action');
+  const event = { sender: h.win.webContents, senderFrame: { url: rendererURL } };
+  await assert.rejects(
+    action(event, 'save-settings', { sitMinutes: 45, standMinutes: 5, startAtLogin: true, reducedMotion: false, sound: true }),
+    /Startup change failed/
+  );
 });
